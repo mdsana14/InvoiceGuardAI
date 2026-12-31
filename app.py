@@ -6,6 +6,7 @@ import json
 from decimal import Decimal, InvalidOperation
 from dotenv import load_dotenv
 from google import genai
+from google.genai import types
 
 load_dotenv()
 
@@ -29,9 +30,10 @@ st.divider()
 if "processed_invoices" not in st.session_state:
     st.session_state["processed_invoices"] = set()
 
-uploaded_file = st.file_uploader(
-    "Upload an invoice",
-    type=["pdf", "png", "jpg", "jpeg"]
+uploaded_files = st.file_uploader(
+    "Upload invoices",
+    type=["pdf", "png", "jpg", "jpeg"],
+    accept_multiple_files=True
 )
 
 
@@ -95,6 +97,63 @@ def extract_invoice_details(invoice_text):
     )
 
     return json.loads(response.text)
+
+def extract_invoice_from_image(image_parts):
+
+    api_key = os.getenv("GEMINI_API_KEY")
+
+    if not api_key:
+        raise ValueError("Gemini API key not found in .env file.")
+
+    client = genai.Client(api_key=api_key)
+
+    prompt = """
+    You are an invoice data extraction assistant.
+
+    Read the provided invoice image or scanned document.
+
+    Return ONLY valid JSON with this structure:
+
+    {
+        "vendor_name": null,
+        "invoice_number": null,
+        "invoice_date": null,
+        "due_date": null,
+        "customer_name": null,
+        "currency": null,
+        "line_items": [
+            {
+                "description": null,
+                "quantity": null,
+                "unit_price": null,
+                "amount": null
+            }
+        ],
+        "subtotal": null,
+        "tax": null,
+        "total": null,
+        "missing_fields": []
+    }
+
+    Rules:
+    - Do not guess missing information.
+    - Use null for unavailable values.
+    - Keep amounts and quantities as numbers.
+    - Use an empty list if no line items are found.
+    - Mention important missing fields in missing_fields.
+    - Extract only information visible in the document.
+    """
+
+    response = client.models.generate_content(
+        model="gemini-3.5-flash-lite",
+        contents=[prompt] + image_parts,
+        config={
+            "response_mime_type": "application/json"
+        }
+    )
+
+    return json.loads(response.text)
+
 
 
 # -----------------------------------------
@@ -327,11 +386,14 @@ def edit_invoice_details(data):
             )
 
         with amount2:
-
             tax = st.text_input(
                 "Tax",
-                value=str(data.get("tax") or "")
-            )
+                value=(
+                    str(data.get("tax"))
+                    if data.get("tax") is not None
+                    else ""
+                )
+            )   
 
         with amount3:
 
@@ -433,216 +495,350 @@ def edit_invoice_details(data):
         st.rerun()
 
 
+
+
 # -----------------------------------------
-# 6. PDF UPLOAD AND TEXT EXTRACTION
+# 6. MULTIPLE PDF AND IMAGE UPLOAD
 # -----------------------------------------
 
-if uploaded_file is not None:
+if uploaded_files:
 
-    st.success(f"Uploaded: {uploaded_file.name}")
+    st.success(
+        f"{len(uploaded_files)} invoice(s) uploaded successfully."
+    )
 
-    if uploaded_file.name.lower().endswith(".pdf"):
+    # Process all uploaded invoices
+    if st.button(
+        "Extract and Verify All Invoices",
+        type="primary"
+    ):
 
-        try:
+        st.session_state.pop("batch_invoices", None)
+        st.session_state.pop("invoice_data", None)
+        st.session_state.pop("is_duplicate", None)
+        st.session_state.pop("review_saved", None)
 
-            pdf_document = fitz.open(
-                stream=uploaded_file.getvalue(),
-                filetype="pdf"
-            )
+        results = []
 
-            extracted_text = ""
+        for file_index, uploaded_file in enumerate(uploaded_files):
 
-            for page in pdf_document:
-                extracted_text += page.get_text() + "\n"
+            st.write(f"Processing: {uploaded_file.name}")
 
-            pdf_document.close()
+            try:
 
-            if extracted_text.strip():
+                image_parts = []
+                extracted_text = ""
 
-                with st.expander("View extracted PDF text"):
-                    st.text(extracted_text)
+                file_bytes = uploaded_file.getvalue()
+                file_name = uploaded_file.name.lower()
 
-                if st.button(
-                    "Extract Invoice Details",
-                    type="primary"
-                ):
+                if file_name.endswith(".pdf"):
 
-                    # Clear previous invoice result for a new extraction
-                    st.session_state.pop("invoice_data", None)
-                    st.session_state.pop("is_duplicate", None)
-                    st.session_state.pop("review_saved", None)
+                    pdf_document = fitz.open(
+                        stream=file_bytes,
+                        filetype="pdf"
+                    )
 
-                    with st.spinner(
-                        "Gemini AI is analyzing your invoice..."
-                    ):
+                    for page in pdf_document:
 
-                        try:
+                        extracted_text += page.get_text() + "\n"
 
-                            invoice_data = extract_invoice_details(
-                                extracted_text
+                    if not extracted_text.strip():
+
+                        st.info(
+                            f"Scanned PDF detected: {uploaded_file.name}"
+                        )
+
+                        for page in pdf_document:
+
+                            pixmap = page.get_pixmap(
+                                dpi=150,
+                                alpha=False
                             )
 
-                            st.session_state["invoice_data"] = invoice_data
+                            image_bytes = pixmap.tobytes("png")
 
-                            is_duplicate = check_duplicate(invoice_data)
+                            image_parts.append(
+                                types.Part.from_bytes(
+                                    data=image_bytes,
+                                    mime_type="image/png"
+                                )
+                            )
 
-                            st.session_state["is_duplicate"] = is_duplicate
+                            if len(image_parts) >= 5:
+                                break
 
-                        except Exception as error:
+                    pdf_document.close()
 
-                            st.error(f"Extraction failed: {error}")
+                else:
 
-                # Display results
-                if "invoice_data" in st.session_state:
-
-                    data = st.session_state["invoice_data"]
-
-                    is_duplicate = st.session_state.get(
-                        "is_duplicate", False
+                    mime_type = (
+                        "image/png"
+                        if file_name.endswith(".png")
+                        else "image/jpeg"
                     )
 
-                    # ---------------------------------
-                    # VERIFICATION RESULTS
-                    # ---------------------------------
-
-                    verification = verify_invoice(data)
-
-                    st.divider()
-                    st.header("Invoice Verification")
-
-                    if is_duplicate:
-
-                        st.error("Possible Duplicate Invoice Detected!")
-
-                        st.warning(
-                            "An invoice with the same vendor name "
-                            "and invoice number was already processed."
+                    image_parts.append(
+                        types.Part.from_bytes(
+                            data=file_bytes,
+                            mime_type=mime_type
                         )
-
-                    elif verification["passed"]:
-
-                        st.success(
-                            "All basic verification checks passed."
-                        )
-
-                    else:
-
-                        st.error("Verification issues found.")
-
-                    if verification["passed"] and not is_duplicate:
-
-                        st.subheader("Ready for Human Review")
-
-                    else:
-
-                        st.subheader("Needs Human Review")
-
-                    if verification["issues"]:
-
-                        for issue in verification["issues"]:
-                            st.warning(issue)
-
-                    # ---------------------------------
-                    # HUMAN EDITING SECTION
-                    # ---------------------------------
-
-                    edit_invoice_details(data)
-
-                    # ---------------------------------
-                    # DISPLAY UPDATED DETAILS
-                    # ---------------------------------
-
-                    st.divider()
-                    st.header("Current Invoice Details")
-
-                    col1, col2 = st.columns(2)
-
-                    with col1:
-
-                        st.write("**Vendor Name**")
-                        st.write(data.get("vendor_name") or "Not found")
-
-                        st.write("**Invoice Number**")
-                        st.write(data.get("invoice_number") or "Not found")
-
-                        st.write("**Invoice Date**")
-                        st.write(data.get("invoice_date") or "Not found")
-
-                    with col2:
-
-                        st.write("**Customer Name**")
-                        st.write(data.get("customer_name") or "Not found")
-
-                        st.write("**Due Date**")
-                        st.write(data.get("due_date") or "Not found")
-
-                        st.write("**Currency**")
-                        st.write(data.get("currency") or "Not found")
-
-                    st.subheader("Line Items")
-
-                    items = data.get("line_items") or []
-
-                    if items:
-
-                        st.dataframe(
-                            items,
-                            use_container_width=True
-                        )
-
-                    else:
-
-                        st.info("No line items were extracted.")
-
-                    st.subheader("Invoice Amounts")
-
-                    a, b, c = st.columns(3)
-
-                    a.metric("Subtotal", str(data.get("subtotal")))
-                    b.metric("Tax", str(data.get("tax")))
-                    c.metric("Total", str(data.get("total")))
-
-                    st.subheader("Missing Information")
-
-                    missing = data.get("missing_fields") or []
-
-                    if missing:
-
-                        st.warning(", ".join(missing))
-
-                    else:
-
-                        st.success(
-                            "No required fields are currently missing."
-                        )
-
-                    if st.session_state.get("review_saved", False):
-
-                        st.success(
-                            "Your corrections have been saved and "
-                            "the invoice has been checked again."
-                        )
-
-                    st.info(
-                        "AI extraction is not proof of correctness. "
-                        "Please verify the invoice before making any "
-                        "payment decision."
                     )
+
+                # Gemini extraction
+                if extracted_text.strip():
+
+                    invoice_data = extract_invoice_details(
+                        extracted_text
+                    )
+
+                else:
+
+                    invoice_data = extract_invoice_from_image(
+                        image_parts
+                    )
+
+                # Duplicate detection
+                is_duplicate = check_duplicate(invoice_data)
+
+                results.append({
+                    "filename": uploaded_file.name,
+                    "data": invoice_data,
+                    "is_duplicate": is_duplicate,
+                    "error": None
+                })
+
+            except Exception as error:
+
+                results.append({
+                    "filename": uploaded_file.name,
+                    "data": None,
+                    "is_duplicate": False,
+                    "error": str(error)
+                })
+
+        st.session_state["batch_invoices"] = results
+
+        st.rerun()
+
+    # Display batch results
+    if "batch_invoices" in st.session_state:
+
+        results = st.session_state["batch_invoices"]
+
+        st.divider()
+        st.header("Batch Processing Results")
+
+        successful = sum(
+            1 for item in results
+            if item["data"] is not None
+        )
+
+        failed = len(results) - successful
+
+        col1, col2, col3 = st.columns(3)
+
+        col1.metric("Total Invoices", len(results))
+        col2.metric("Successfully Processed", successful)
+        col3.metric("Failed", failed)
+
+        # Summary table
+        summary = []
+
+        for index, item in enumerate(results):
+
+            if item["data"] is None:
+
+                summary.append({
+                    "Invoice": item["filename"],
+                    "Vendor": "Processing failed",
+                    "Invoice Number": "-",
+                    "Total": "-",
+                    "Status": "Processing Error"
+                })
 
             else:
 
+                data = item["data"]
+                verification = verify_invoice(data)
+
+                if item["is_duplicate"]:
+                    status = "Possible Duplicate"
+
+                elif verification["passed"]:
+                    status = "Ready for Human Review"
+
+                else:
+                    status = "Needs Human Review"
+
+                summary.append({
+                    "Invoice": item["filename"],
+                    "Vendor": data.get("vendor_name") or "Not found",
+                    "Invoice Number": data.get("invoice_number") or "Not found",
+                    "Total": data.get("total"),
+                    "Status": status
+                })
+
+        st.dataframe(
+            summary,
+            use_container_width=True
+        )
+
+        # Select one invoice for detailed review
+        st.divider()
+        st.header("Review Individual Invoice")
+
+        successful_items = [
+            item for item in results
+            if item["data"] is not None
+        ]
+
+        if successful_items:
+
+            selected_label = st.selectbox(
+                "Select an invoice to review",
+                [
+                    f"{index + 1}. {item['filename']}"
+                    for index, item in enumerate(successful_items)
+                ]
+            )
+
+            selected_index = [
+                f"{index + 1}. {item['filename']}"
+                for index, item in enumerate(successful_items)
+            ].index(selected_label)
+
+            selected_item = successful_items[selected_index]
+
+            data = selected_item["data"]
+            is_duplicate = selected_item["is_duplicate"]
+
+            st.subheader(selected_item["filename"])
+
+            verification = verify_invoice(data)
+
+            if is_duplicate:
+
+                st.error("Possible Duplicate Invoice Detected!")
+
                 st.warning(
-                    "No readable text found. This may be a scanned PDF. "
-                    "Image processing will be added separately."
+                    "An invoice with the same vendor name "
+                    "and invoice number was already processed."
                 )
 
-        except Exception as error:
+            elif verification["passed"]:
 
-            st.error(f"Unable to read PDF: {error}")
+                st.success("All basic verification checks passed.")
 
-    else:
+            else:
 
-        st.warning(
-            "Image uploaded successfully. "
-            "Image-based invoice extraction will be added separately."
-        )
+                st.error("Verification issues found.")
+
+            if verification["passed"] and not is_duplicate:
+
+                st.subheader("Ready for Human Review")
+
+            else:
+
+                st.subheader("Needs Human Review")
+
+            for issue in verification["issues"]:
+                st.warning(issue)
+
+            # Human editing
+            edit_invoice_details(data)
+
+            # Current invoice details
+            st.divider()
+            st.header("Current Invoice Details")
+
+            col1, col2 = st.columns(2)
+
+            with col1:
+
+                st.write("**Vendor Name**")
+                st.write(data.get("vendor_name") or "Not found")
+
+                st.write("**Invoice Number**")
+                st.write(data.get("invoice_number") or "Not found")
+
+                st.write("**Invoice Date**")
+                st.write(data.get("invoice_date") or "Not found")
+
+            with col2:
+
+                st.write("**Customer Name**")
+                st.write(data.get("customer_name") or "Not found")
+
+                st.write("**Due Date**")
+                st.write(data.get("due_date") or "Not found")
+
+                st.write("**Currency**")
+                st.write(data.get("currency") or "Not found")
+
+            st.subheader("Line Items")
+
+            items = data.get("line_items") or []
+
+            if items:
+
+                st.dataframe(
+                    items,
+                    use_container_width=True
+                )
+
+            else:
+
+                st.info("No line items were extracted.")
+
+            st.subheader("Invoice Amounts")
+
+            a, b, c = st.columns(3)
+
+            a.metric("Subtotal", str(data.get("subtotal")))
+            b.metric("Tax", str(data.get("tax")))
+            c.metric("Total", str(data.get("total")))
+
+            st.subheader("Missing Information")
+
+            missing = data.get("missing_fields") or []
+
+            if missing:
+
+                st.warning(", ".join(missing))
+
+            else:
+
+                st.success(
+                    "No required fields are currently missing."
+                )
+
+            if st.session_state.get("review_saved", False):
+
+                st.success(
+                    "Your corrections have been saved and "
+                    "the invoice has been checked again."
+                )
+
+            st.info(
+                "AI extraction is not proof of correctness. "
+                "Please verify the invoice before making "
+                "any payment decision."
+            )
+
+        else:
+
+            st.warning("No invoices were successfully processed.")
+
+        # Display processing errors
+        for item in results:
+
+            if item["error"]:
+
+                st.error(
+                    f"{item['filename']}: {item['error']}"
+                )
+
+else:
+
+    st.info("Please upload one or more invoice files to begin.")
