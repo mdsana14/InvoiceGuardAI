@@ -1,5 +1,13 @@
+
 import streamlit as st
 import fitz
+import os
+import json
+from dotenv import load_dotenv
+from google import genai
+
+# Load API key
+load_dotenv()
 
 st.set_page_config(
     page_title="InvoiceGuard AI",
@@ -12,21 +20,78 @@ st.subheader("AI-Powered Invoice Extraction and Verification")
 
 st.write(
     "Upload an invoice to extract important details "
-    "and check whether it needs human review."
+    "and identify information that needs human review."
 )
 
 st.divider()
 
-st.header("Upload Invoice")
-
 uploaded_file = st.file_uploader(
-    "Choose an invoice file",
+    "Upload an invoice",
     type=["pdf", "png", "jpg", "jpeg"]
 )
 
+def extract_invoice_details(invoice_text):
+    api_key = os.getenv("GEMINI_API_KEY")
+
+    if not api_key:
+        raise ValueError("Gemini API key not found in .env file.")
+
+    client = genai.Client(api_key=api_key)
+
+    prompt = f"""
+    You are an invoice data extraction assistant.
+
+    Read the invoice text below and extract the information.
+
+    Return ONLY valid JSON with this structure:
+
+    {{
+        "vendor_name": "",
+        "invoice_number": "",
+        "invoice_date": "",
+        "due_date": "",
+        "customer_name": "",
+        "currency": "",
+        "line_items": [
+            {{
+                "description": "",
+                "quantity": 0,
+                "unit_price": 0,
+                "amount": 0
+            }}
+        ],
+        "subtotal": 0,
+        "tax": 0,
+        "total": 0,
+        "missing_fields": []
+    }}
+
+    Rules:
+    - Do not guess missing information.
+    - Use null for unavailable values.
+    - Keep amounts as numbers, not strings.
+    - Use an empty list if no line items are found.
+    - Mention important missing fields in missing_fields.
+    - Extract only information supported by the invoice.
+
+    Invoice text:
+    {invoice_text}
+    """
+
+    response = client.models.generate_content(
+        model="gemini-3.5-flash-lite",
+        contents=prompt,
+        config={
+            "response_mime_type": "application/json"
+        }
+    )
+
+    return json.loads(response.text)
+
+
 if uploaded_file is not None:
 
-    st.success(f"Uploaded successfully: {uploaded_file.name}")
+    st.success(f"Uploaded: {uploaded_file.name}")
 
     if uploaded_file.name.lower().endswith(".pdf"):
 
@@ -37,31 +102,98 @@ if uploaded_file is not None:
 
         extracted_text = ""
 
-        for page_number, page in enumerate(pdf_document):
+        for page in pdf_document:
             extracted_text += page.get_text() + "\n"
 
         pdf_document.close()
 
-        st.subheader("Extracted Invoice Text")
-
         if extracted_text.strip():
-            st.text_area(
-                "PDF Content",
-                extracted_text,
-                height=300
-            )
-            st.success("PDF text extraction completed.")
+
+            with st.expander("View extracted PDF text"):
+                st.text(extracted_text)
+
+            if st.button("Extract Invoice Details", type="primary"):
+
+                with st.spinner("Gemini AI is analyzing your invoice..."):
+
+                    try:
+                        invoice_data = extract_invoice_details(
+                            extracted_text
+                        )
+
+                        st.session_state["invoice_data"] = invoice_data
+
+                    except Exception as error:
+                        st.error(f"Extraction failed: {error}")
+
+            if "invoice_data" in st.session_state:
+
+                data = st.session_state["invoice_data"]
+
+                st.divider()
+                st.header("Extracted Invoice Details")
+
+                col1, col2 = st.columns(2)
+
+                with col1:
+                    st.write("**Vendor Name**")
+                    st.write(data.get("vendor_name") or "Not found")
+
+                    st.write("**Invoice Number**")
+                    st.write(data.get("invoice_number") or "Not found")
+
+                    st.write("**Invoice Date**")
+                    st.write(data.get("invoice_date") or "Not found")
+
+                with col2:
+                    st.write("**Customer Name**")
+                    st.write(data.get("customer_name") or "Not found")
+
+                    st.write("**Due Date**")
+                    st.write(data.get("due_date") or "Not found")
+
+                    st.write("**Currency**")
+                    st.write(data.get("currency") or "Not found")
+
+                st.subheader("Line Items")
+
+                items = data.get("line_items") or []
+
+                if items:
+                    st.dataframe(items, use_container_width=True)
+                else:
+                    st.info("No line items were extracted.")
+
+                st.subheader("Invoice Amounts")
+
+                a, b, c = st.columns(3)
+
+                a.metric("Subtotal", str(data.get("subtotal")))
+                b.metric("Tax", str(data.get("tax")))
+                c.metric("Total", str(data.get("total")))
+
+                st.subheader("Missing Information")
+
+                missing = data.get("missing_fields") or []
+
+                if missing:
+                    st.warning(", ".join(missing))
+                else:
+                    st.success("No missing fields reported by AI.")
+
+                st.info(
+                    "AI extraction is not proof of correctness. "
+                    "Please verify the invoice before making any payment decision."
+                )
+
         else:
             st.warning(
                 "No readable text found. This may be a scanned PDF. "
-                "It needs OCR or AI image processing."
+                "Image processing will be added separately."
             )
 
     else:
-        st.info(
+        st.warning(
             "Image uploaded successfully. "
-            "Image text extraction will be added next."
+            "Image-based invoice extraction will be added separately."
         )
-
-else:
-    st.caption("Supported formats: PDF, PNG, JPG and JPEG")
