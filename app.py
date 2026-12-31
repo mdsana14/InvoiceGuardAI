@@ -88,6 +88,100 @@ def extract_invoice_details(invoice_text):
 
     return json.loads(response.text)
 
+from decimal import Decimal, InvalidOperation
+
+def to_decimal(value):
+    """Safely convert an invoice value into Decimal."""
+    if value is None or value == "":
+        return None
+
+    try:
+        return Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+
+
+def verify_invoice(data):
+    """Independently check extracted invoice information."""
+
+    issues = []
+
+    # 1. Check required fields
+    required_fields = [
+        "vendor_name",
+        "invoice_number",
+        "invoice_date",
+        "total"
+    ]
+
+    for field in required_fields:
+        if not data.get(field):
+            issues.append(f"Missing required field: {field}")
+
+    # 2. Check line-item calculations
+    items = data.get("line_items") or []
+    item_amounts = []
+
+    for index, item in enumerate(items, start=1):
+        quantity = to_decimal(item.get("quantity"))
+        unit_price = to_decimal(item.get("unit_price"))
+        amount = to_decimal(item.get("amount"))
+
+        if quantity is None or unit_price is None or amount is None:
+            issues.append(
+                f"Line item {index}: Missing or invalid numerical values."
+            )
+            continue
+
+        expected_amount = quantity * unit_price
+
+        if abs(expected_amount - amount) > Decimal("0.01"):
+            issues.append(
+                f"Line item {index}: Quantity × unit price "
+                f"does not match the amount."
+            )
+
+        item_amounts.append(amount)
+
+    # 3. Check subtotal against line items
+    subtotal = to_decimal(data.get("subtotal"))
+
+    if subtotal is None:
+        issues.append("Subtotal is missing or invalid.")
+    elif item_amounts:
+        calculated_subtotal = sum(item_amounts, Decimal("0"))
+
+        if abs(calculated_subtotal - subtotal) > Decimal("0.01"):
+            issues.append(
+                "Subtotal does not match the sum of line-item amounts."
+            )
+    elif not items:
+        issues.append("No line items available for subtotal verification.")
+
+    # 4. Check tax and total
+    tax = to_decimal(data.get("tax"))
+    total = to_decimal(data.get("total"))
+
+    if tax is None:
+        issues.append("Tax is missing or invalid.")
+
+    if total is None:
+        issues.append("Total is missing or invalid.")
+
+    if subtotal is not None and tax is not None and total is not None:
+        calculated_total = subtotal + tax
+
+        if abs(calculated_total - total) > Decimal("0.01"):
+            issues.append(
+                "Subtotal plus tax does not match the invoice total."
+            )
+
+    return {
+        "passed": len(issues) == 0,
+        "issues": issues
+    }
+
+
 
 if uploaded_file is not None:
 
@@ -129,6 +223,21 @@ if uploaded_file is not None:
             if "invoice_data" in st.session_state:
 
                 data = st.session_state["invoice_data"]
+                                # Verify invoice independently using Python
+                verification = verify_invoice(data)
+
+                st.divider()
+                st.header("Invoice Verification")
+
+                if verification["passed"]:
+                    st.success("All basic verification checks passed.")
+                    st.subheader("Ready for Human Review")
+                else:
+                    st.error("Verification issues found.")
+                    st.subheader("Needs Human Review")
+
+                    for issue in verification["issues"]:
+                        st.warning(issue)
 
                 st.divider()
                 st.header("Extracted Invoice Details")
