@@ -7,10 +7,8 @@ from decimal import Decimal, InvalidOperation
 from dotenv import load_dotenv
 from google import genai
 
-# Load API key from .env
 load_dotenv()
 
-# Page configuration
 st.set_page_config(
     page_title="InvoiceGuard AI",
     page_icon="🧾",
@@ -93,9 +91,7 @@ def extract_invoice_details(invoice_text):
     response = client.models.generate_content(
         model="gemini-3.5-flash-lite",
         contents=prompt,
-        config={
-            "response_mime_type": "application/json"
-        }
+        config={"response_mime_type": "application/json"}
     )
 
     return json.loads(response.text)
@@ -111,10 +107,28 @@ def to_decimal(value):
         return None
 
     try:
-        return Decimal(str(value))
+        number = Decimal(str(value))
+
+        if not number.is_finite():
+            return None
+
+        return number
 
     except (InvalidOperation, ValueError, TypeError):
         return None
+
+
+def convert_amount(value):
+
+    if value is None or str(value).strip() == "":
+        return None
+
+    number = to_decimal(value)
+
+    if number is None:
+        return value
+
+    return float(number)
 
 
 # -----------------------------------------
@@ -125,7 +139,6 @@ def verify_invoice(data):
 
     issues = []
 
-    # Check required fields
     required_fields = [
         "vendor_name",
         "invoice_number",
@@ -138,7 +151,6 @@ def verify_invoice(data):
         if not data.get(field):
             issues.append(f"Missing required field: {field}")
 
-    # Check line-item calculations
     items = data.get("line_items") or []
     item_amounts = []
 
@@ -166,7 +178,6 @@ def verify_invoice(data):
 
         item_amounts.append(amount)
 
-    # Check subtotal
     subtotal = to_decimal(data.get("subtotal"))
 
     if subtotal is None:
@@ -185,9 +196,10 @@ def verify_invoice(data):
 
     else:
 
-        issues.append("No valid line items available for subtotal verification.")
+        issues.append(
+            "No valid line items available for subtotal verification."
+        )
 
-    # Check tax and total
     tax = to_decimal(data.get("tax"))
     total = to_decimal(data.get("total"))
 
@@ -217,7 +229,7 @@ def verify_invoice(data):
 # 4. DUPLICATE INVOICE DETECTION
 # -----------------------------------------
 
-def check_duplicate(data):
+def get_invoice_key(data):
 
     vendor = str(
         data.get("vendor_name") or ""
@@ -227,11 +239,18 @@ def check_duplicate(data):
         data.get("invoice_number") or ""
     ).strip().lower()
 
-    # Cannot reliably check duplicates without both fields
     if not vendor or not invoice_number:
-        return False
+        return None
 
-    invoice_key = (vendor, invoice_number)
+    return (vendor, invoice_number)
+
+
+def check_duplicate(data):
+
+    invoice_key = get_invoice_key(data)
+
+    if invoice_key is None:
+        return False
 
     processed = st.session_state["processed_invoices"]
 
@@ -244,7 +263,178 @@ def check_duplicate(data):
 
 
 # -----------------------------------------
-# 5. PDF UPLOAD AND TEXT EXTRACTION
+# 5. HUMAN REVIEW AND EDITING
+# -----------------------------------------
+
+def edit_invoice_details(data):
+
+    st.divider()
+    st.header("Human Review and Edit")
+    st.write(
+        "Review the extracted information. "
+        "Correct any mistakes before continuing."
+    )
+
+    with st.form("invoice_edit_form"):
+
+        st.subheader("Basic Information")
+
+        col1, col2 = st.columns(2)
+
+        with col1:
+
+            vendor_name = st.text_input(
+                "Vendor Name",
+                value=str(data.get("vendor_name") or "")
+            )
+
+            invoice_number = st.text_input(
+                "Invoice Number",
+                value=str(data.get("invoice_number") or "")
+            )
+
+            invoice_date = st.text_input(
+                "Invoice Date",
+                value=str(data.get("invoice_date") or "")
+            )
+
+        with col2:
+
+            customer_name = st.text_input(
+                "Customer Name",
+                value=str(data.get("customer_name") or "")
+            )
+
+            due_date = st.text_input(
+                "Due Date",
+                value=str(data.get("due_date") or "")
+            )
+
+            currency = st.text_input(
+                "Currency",
+                value=str(data.get("currency") or "")
+            )
+
+        st.subheader("Invoice Amounts")
+
+        amount1, amount2, amount3 = st.columns(3)
+
+        with amount1:
+
+            subtotal = st.text_input(
+                "Subtotal",
+                value=str(data.get("subtotal") or "")
+            )
+
+        with amount2:
+
+            tax = st.text_input(
+                "Tax",
+                value=str(data.get("tax") or "")
+            )
+
+        with amount3:
+
+            total = st.text_input(
+                "Total",
+                value=str(data.get("total") or "")
+            )
+
+        st.subheader("Edit Line Items")
+
+        items = data.get("line_items") or []
+
+        if items:
+
+            edited_items = st.data_editor(
+                items,
+                num_rows="dynamic",
+                use_container_width=True,
+                key="invoice_line_items_editor"
+            )
+
+        else:
+
+            edited_items = []
+
+            st.info(
+                "No line items were extracted. "
+                "Line-item editing is unavailable."
+            )
+
+        save_button = st.form_submit_button(
+            "Save Changes and Recheck Invoice",
+            type="primary"
+        )
+
+    if save_button:
+
+        old_key = get_invoice_key(data)
+
+        # Update the extracted information
+        data["vendor_name"] = vendor_name.strip() or None
+        data["invoice_number"] = invoice_number.strip() or None
+        data["invoice_date"] = invoice_date.strip() or None
+        data["customer_name"] = customer_name.strip() or None
+        data["due_date"] = due_date.strip() or None
+        data["currency"] = currency.strip() or None
+
+        data["subtotal"] = convert_amount(subtotal)
+        data["tax"] = convert_amount(tax)
+        data["total"] = convert_amount(total)
+        
+
+        if items:
+            if hasattr(edited_items, "to_dict"):
+                data["line_items"] = edited_items.to_dict(
+                    orient="records"
+                )
+            else:
+                data["line_items"] = edited_items
+
+        # Update missing field information
+        data["missing_fields"] = [
+            field
+            for field in [
+                "vendor_name",
+                "invoice_number",
+                "invoice_date",
+                "total"
+            ]
+            if not data.get(field)
+        ]
+
+        # Recheck duplicate status if the invoice identity changed
+        new_key = get_invoice_key(data)
+
+        if new_key != old_key:
+
+            processed = st.session_state["processed_invoices"]
+
+            if old_key is not None:
+                processed.discard(old_key)
+
+            if new_key is None:
+
+                st.session_state["is_duplicate"] = False
+
+            elif new_key in processed:
+
+                st.session_state["is_duplicate"] = True
+
+            else:
+
+                processed.add(new_key)
+                st.session_state["is_duplicate"] = False
+
+        st.session_state["invoice_data"] = data
+        st.session_state["review_saved"] = True
+
+        st.rerun()
+
+
+# -----------------------------------------
+# 6. PDF UPLOAD AND TEXT EXTRACTION
 # -----------------------------------------
 
 if uploaded_file is not None:
@@ -272,11 +462,15 @@ if uploaded_file is not None:
                 with st.expander("View extracted PDF text"):
                     st.text(extracted_text)
 
-                # AI extraction button
                 if st.button(
                     "Extract Invoice Details",
                     type="primary"
                 ):
+
+                    # Clear previous invoice result for a new extraction
+                    st.session_state.pop("invoice_data", None)
+                    st.session_state.pop("is_duplicate", None)
+                    st.session_state.pop("review_saved", None)
 
                     with st.spinner(
                         "Gemini AI is analyzing your invoice..."
@@ -288,10 +482,8 @@ if uploaded_file is not None:
                                 extracted_text
                             )
 
-                            # Store the new result
                             st.session_state["invoice_data"] = invoice_data
 
-                            # Check duplicate status
                             is_duplicate = check_duplicate(invoice_data)
 
                             st.session_state["is_duplicate"] = is_duplicate
@@ -309,12 +501,11 @@ if uploaded_file is not None:
                         "is_duplicate", False
                     )
 
-                    # Run independent verification
-                    verification = verify_invoice(data)
-
                     # ---------------------------------
                     # VERIFICATION RESULTS
                     # ---------------------------------
+
+                    verification = verify_invoice(data)
 
                     st.divider()
                     st.header("Invoice Verification")
@@ -346,18 +537,23 @@ if uploaded_file is not None:
 
                         st.subheader("Needs Human Review")
 
-                    # Display verification issues
                     if verification["issues"]:
 
                         for issue in verification["issues"]:
                             st.warning(issue)
 
                     # ---------------------------------
-                    # EXTRACTED INVOICE DETAILS
+                    # HUMAN EDITING SECTION
+                    # ---------------------------------
+
+                    edit_invoice_details(data)
+
+                    # ---------------------------------
+                    # DISPLAY UPDATED DETAILS
                     # ---------------------------------
 
                     st.divider()
-                    st.header("Extracted Invoice Details")
+                    st.header("Current Invoice Details")
 
                     col1, col2 = st.columns(2)
 
@@ -383,7 +579,6 @@ if uploaded_file is not None:
                         st.write("**Currency**")
                         st.write(data.get("currency") or "Not found")
 
-                    # Line items
                     st.subheader("Line Items")
 
                     items = data.get("line_items") or []
@@ -399,27 +594,14 @@ if uploaded_file is not None:
 
                         st.info("No line items were extracted.")
 
-                    # Invoice amounts
                     st.subheader("Invoice Amounts")
 
                     a, b, c = st.columns(3)
 
-                    a.metric(
-                        "Subtotal",
-                        str(data.get("subtotal"))
-                    )
+                    a.metric("Subtotal", str(data.get("subtotal")))
+                    b.metric("Tax", str(data.get("tax")))
+                    c.metric("Total", str(data.get("total")))
 
-                    b.metric(
-                        "Tax",
-                        str(data.get("tax"))
-                    )
-
-                    c.metric(
-                        "Total",
-                        str(data.get("total"))
-                    )
-
-                    # Missing information
                     st.subheader("Missing Information")
 
                     missing = data.get("missing_fields") or []
@@ -431,7 +613,14 @@ if uploaded_file is not None:
                     else:
 
                         st.success(
-                            "No missing fields reported by AI."
+                            "No required fields are currently missing."
+                        )
+
+                    if st.session_state.get("review_saved", False):
+
+                        st.success(
+                            "Your corrections have been saved and "
+                            "the invoice has been checked again."
                         )
 
                     st.info(
